@@ -1,0 +1,15 @@
+[project]
+name = "trading-autoresearch"
+version = "0.1.0"
+description = "AI agents running autonomous trading strategy research"
+requires-python = ">=3.10"
+dependencies = [
+    "numpy",
+    "pandas",
+    "python-binance",
+    "gymnasium",
+    "stable-baselines3",
+    "shimmy>=2.0",
+    "ta",
+    "python-dotenv",
+]
