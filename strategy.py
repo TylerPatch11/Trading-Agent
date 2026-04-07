@@ -1,17 +1,18 @@
 """
 strategy.py - ETH Hybrid EMA+BB Smart Money v3 (Production)
-ALL-TIME BEST: Val +10.54% | Train +9.72% | Sharpe 43.88
-Config: am1.85 rr3.0 mh360 ef12/es26/et44 bb15/2.0/sq40 cb0.3 bt0.75
-Features: EMA cross + BB squeeze + Smart Money + EMA gap accel + Breakeven
+Research note (fee/statistics): alerts use net-of-fee leg returns; optional HTF volume
+filter is available via USE_VOLUME_CONFIRMATION (paper stresses costs + volume evidence).
+Telegram: TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_BACKTEST_ALERTS=1 in .env.
+Config: am2.1 rr3.0 mh180 ef12/es26/et44 bb15/2.0/sq40 cb0.45 bt0.75
 """
 
 import numpy as np, pandas as pd
 
 PAIR = "ETHUSDT"
 HTF_PERIOD = 15
-ATR_SL_MULT = 1.85
+ATR_SL_MULT = 2.1
 RR_RATIO = 3.0
-MAX_HOLD = 360
+MAX_HOLD = 180
 EMA_FAST = 12
 EMA_SLOW = 26
 EMA_TREND = 44
@@ -19,9 +20,12 @@ BB_PERIOD = 15
 BB_STD = 2.0
 BB_SQUEEZE_PCT = 40
 SD_THRESH = 0.003
-CONF_BONUS = 0.3
+CONF_BONUS = 0.45
 BE_TRIGGER_ATR = 0.75
 TRADING_FEE = 0.001
+# From research: confirm signals when HTF volume >= median of prior bars (past-only).
+VOL_LOOKBACK = 20
+USE_VOLUME_CONFIRMATION = False
 
 
 def ema(data, span):
@@ -108,6 +112,11 @@ def generate_positions(df_1m, df_htf):
     supply_zones, demand_zones = find_supply_demand(df_htf)
 
     positions = np.zeros(n, dtype=int)
+    detail_entry = np.full(n, np.nan)
+    detail_sl = np.full(n, np.nan)
+    detail_tp = np.full(n, np.nan)
+    hv = df_htf["volume"].values
+
     stop_loss = take_profit = entry_price = 0.0
     hold_duration = 0
     max_favorable = 0.0
@@ -147,6 +156,9 @@ def generate_positions(df_1m, df_htf):
                 positions[i] = 0; hold_duration = 0; continue
 
             positions[i] = pos
+            detail_entry[i] = entry_price
+            detail_sl[i] = stop_loss
+            detail_tp[i] = take_profit
             continue
 
         if hi <= prev_hi or hi < 52:
@@ -181,6 +193,10 @@ def generate_positions(df_1m, df_htf):
         if not any_bull and not any_bear:
             continue
 
+        if USE_VOLUME_CONFIRMATION and hi >= VOL_LOOKBACK:
+            if float(hv[hi]) < float(np.median(hv[hi - VOL_LOOKBACK : hi])):
+                continue
+
         sm_trend = detect_trend(
             [(j, p) for j, p in swing_highs if j <= hi],
             [(j, p) for j, p in swing_lows if j <= hi])
@@ -194,6 +210,9 @@ def generate_positions(df_1m, df_htf):
             take_profit = price + current_atr * mult * RR_RATIO
             entry_price = price
             positions[i] = 1
+            detail_entry[i] = entry_price
+            detail_sl[i] = stop_loss
+            detail_tp[i] = take_profit
             hold_duration = 0
             max_favorable = 0.0
             breakeven_activated = False
@@ -206,29 +225,52 @@ def generate_positions(df_1m, df_htf):
             take_profit = price - current_atr * mult * RR_RATIO
             entry_price = price
             positions[i] = -1
+            detail_entry[i] = entry_price
+            detail_sl[i] = stop_loss
+            detail_tp[i] = take_profit
             hold_duration = 0
             max_favorable = 0.0
             breakeven_activated = False
             continue
 
-    return positions
+    return positions, detail_entry, detail_sl, detail_tp
 
 
 if __name__ == "__main__":
-    from prepare import load_pair_data, evaluate_strategy, log_experiment, hash_file, get_best_experiment
+    from prepare import (
+        INITIAL_CAPITAL,
+        load_pair_data,
+        evaluate_strategy,
+        log_experiment,
+        hash_file,
+        get_best_experiment,
+    )
+    from telegram_alerts import notify_trades_from_backtest
     import time
 
     print("=" * 70)
     print("  ETH HYBRID EMA+BB SMART MONEY v3 - PRODUCTION")
-    print("  Config: am1.85 rr3.0 mh360 et44 bb15/2.0/sq40 bt0.75 accel")
+    print("  Config: am2.1 rr3.0 mh180 et44 bb15/2.0/sq40 cb0.45 bt0.75 accel")
     print("=" * 70)
 
     train_df, val_df = load_pair_data(PAIR)
     train_htf = aggregate_htf(train_df)
     val_htf = aggregate_htf(val_df)
 
-    val_pos = generate_positions(val_df, val_htf)
-    train_pos = generate_positions(train_df, train_htf)
+    val_pos, val_ent, val_sl, val_tp = generate_positions(val_df, val_htf)
+    train_pos, _, _, _ = generate_positions(train_df, train_htf)
+
+    notify_trades_from_backtest(
+        pair=PAIR,
+        times=val_df["open_time"],
+        closes=val_df["close"].values,
+        positions=val_pos,
+        entry_levels=val_ent,
+        sl_levels=val_sl,
+        tp_levels=val_tp,
+        initial_capital=INITIAL_CAPITAL,
+        fee=TRADING_FEE,
+    )
 
     val_metrics = evaluate_strategy(val_pos, val_df["close"].values, "val")
     train_metrics = evaluate_strategy(train_pos, train_df["close"].values, "train")
